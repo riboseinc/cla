@@ -19,7 +19,7 @@ import { normalizeCommitEmail, emailChallengeHash, EMAIL_CHALLENGE_TTL_MS } from
 import { loadSnapshot, oclaForSlug } from "./store/load";
 import { makeListRecords } from "./store/github-store";
 import { kernelEditions } from "./config";
-import { d1, hasPendingRequest, requestJoin, pendingRequests, decideRequest, audit, createEmailChallenge, liveEmailChallenge, consumeEmailChallenge, upsertOpenPr, removeOpenPr } from "./store/db";
+import { d1, hasPendingRequest, requestJoin, pendingRequests, decideRequest, audit, createEmailChallenge, liveEmailChallenge, consumeEmailChallenge, upsertOpenPr, removeOpenPr, webhookHealthByOrg, webhookHealthByRepo } from "./store/db";
 import { verifyEvidence } from "./store/evidence";
 import { sha256Hex } from "./portal/oidc";
 import { sendMail, mailDeps } from "./notify/mail";
@@ -1193,6 +1193,23 @@ export function createApp(env: Env, overrides?: { fetcher?: FetchLike; now?: () 
 
     // The repo-centric coverage report (issue #88): repos x people x
     // state, one bounded step per call, cursor-persisting. Read-only.
+    // Webhook liveness (riboseinc/cla#143 follow-up): per-org last
+    // PR-event times from the open_prs index. A starving org is a
+    // delivery outage, not a quiet day — drill down with ?org=slug
+    // for the per-repo breakdown. Read-only.
+    app.get("/admin/webhook-health", async (c) => {
+      if (!opsGuard(c)) return c.json({ error: "forbidden" }, 403);
+      const db = d1(env);
+      if (!db) return c.json({ error: "webhook health is unavailable (D1 unconfigured)" }, 503);
+      const org = c.req.query("org");
+      if (org !== undefined && org !== "") {
+        if (!/^[A-Za-z0-9][A-Za-z0-9-]{0,38}$/.test(org)) return c.json({ error: "org must be a plain org slug" }, 400);
+        const repos = await webhookHealthByRepo(db, org);
+        return c.json({ org: org.toLowerCase(), repos });
+      }
+      return c.json({ orgs: await webhookHealthByOrg(db) });
+    });
+
     app.get("/admin/repos-coverage", async (c) => {
       if (!opsGuard(c)) return c.json({ error: "forbidden" }, 403);
       const inst = Number(c.req.query("installation_id"));
