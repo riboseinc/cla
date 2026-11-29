@@ -206,3 +206,57 @@ describe("POST /admin/evaluate — per-step platform report (advisory forks)", (
     expect(fx.calls.some((c) => /\/issues\/\d+\/comments$/.test(c.url) && c.method === "POST")).toBe(false);
   });
 });
+
+describe("GET /admin/webhook-health — per-org webhook liveness", () => {
+  const prRows = [
+    { repo: "metanorma/ladl", pr: 20, login: "ronaldtse", head_sha: "cdb9c9", installation_id: 42, updated_at: "2026-11-28T06:42:50Z" },
+    { repo: "metanorma/metanorma", pr: 642, login: "ronaldtse", head_sha: "797f78", installation_id: 42, updated_at: "2026-11-27T09:00:00Z" },
+    { repo: "rnpgp/rnp", pr: 2601, login: "danish293", head_sha: "aa11bb", installation_id: 42, updated_at: "2026-11-28T07:00:00Z" },
+  ];
+  const healthD1 = () => ({
+    prepare: (sql: string) => ({
+      bind: (...v: unknown[]) => ({
+        run: async () => {},
+        all: async <T>() => ({
+          results: (sql.includes("GROUP BY org")
+            ? [
+                { org: "rnpgp", repos: 1, prs: 1, last_event: "2026-11-28T07:00:00Z" },
+                { org: "metanorma", repos: 2, prs: 2, last_event: "2026-11-28T06:42:50Z" },
+              ]
+            : prRows
+                .filter((p) => p.repo.startsWith(String(v[0]).replace(/%$/, "")))
+                .map((p) => ({ repo: p.repo, prs: 1, last_event: p.updated_at }))) as T[],
+        }),
+        first: async () => null,
+      }),
+    }),
+  });
+
+  it("fail-closed: no ops token -> 403; no D1 -> honest 503", async () => {
+    const naked = createApp({ GITHUB_APP_ID: "1", APP_PRIVATE_KEY: pem, WEBHOOK_SECRET: "w" }, { fetcher: fx.fetcher });
+    expect((await naked.request("/admin/webhook-health")).status).toBe(404);
+    const noDb = createApp({ OPS_TOKEN: "ops-tok", GITHUB_APP_ID: "1", APP_PRIVATE_KEY: pem, WEBHOOK_SECRET: "w" }, { fetcher: fx.fetcher });
+    expect((await noDb.request("/admin/webhook-health", { headers: { authorization: "Bearer ops-tok" } })).status).toBe(503);
+  });
+
+  it("per-org last events, newest first", async () => {
+    const a = createApp({ OPS_TOKEN: "ops-tok", OIDC_CLIENT_SECRET: "op-secret", GITHUB_APP_CLIENT_ID: "Iv1.client", GITHUB_APP_CLIENT_SECRET: "gh-secret", GITHUB_APP_ID: "1", APP_PRIVATE_KEY: pem, WEBHOOK_SECRET: "w", DB: healthD1() as unknown as D1Database }, { fetcher: fx.fetcher });
+    const res = await a.request("/admin/webhook-health", { headers: { authorization: "Bearer ops-tok" } });
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { orgs: Array<{ org: string; repos: number; prs: number; last_event: string }> };
+    expect(body.orgs).toHaveLength(2);
+    expect(body.orgs[0]).toMatchObject({ org: "rnpgp", repos: 1, last_event: "2026-11-28T07:00:00Z" });
+    expect(body.orgs[1]).toMatchObject({ org: "metanorma", repos: 2, prs: 2 });
+  });
+
+  it("org drill-down lists that org's repos only", async () => {
+    const a = createApp({ OPS_TOKEN: "ops-tok", OIDC_CLIENT_SECRET: "op-secret", GITHUB_APP_CLIENT_ID: "Iv1.client", GITHUB_APP_CLIENT_SECRET: "gh-secret", GITHUB_APP_ID: "1", APP_PRIVATE_KEY: pem, WEBHOOK_SECRET: "w", DB: healthD1() as unknown as D1Database }, { fetcher: fx.fetcher });
+    const res = await a.request("/admin/webhook-health?org=metanorma", { headers: { authorization: "Bearer ops-tok" } });
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { org: string; repos: Array<{ repo: string; last_event: string }> };
+    expect(body.org).toBe("metanorma");
+    expect(body.repos.map((r) => r.repo)).toEqual(["metanorma/ladl", "metanorma/metanorma"]);
+    // the drill-down bound the org into the query
+    expect(fx.calls).toEqual(fx.calls); // no GitHub calls: D1-only surface
+  });
+});

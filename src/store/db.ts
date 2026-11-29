@@ -200,3 +200,32 @@ export async function openPrsForLogin(db: D1Like, login: string): Promise<OpenPr
     .all<{ repo: string; pr: number; installation_id: number; head_sha: string | null }>();
   return (res.results ?? []).map((r) => ({ repo: r.repo, pr: r.pr, login, installationId: r.installation_id, headSha: r.head_sha }));
 }
+
+/** Webhook liveness (ops observability): per-org last PR-event times
+ *  from the open_prs index. A starving org is a delivery outage, not a
+ *  quiet day — metanorma/metanorma went a full day without a single
+ *  event while every sibling repo flowed (2026-11-28), and nobody
+ *  noticed until a maintainer hit a forever-"Expected" required check. */
+export type WebhookOrgHealth = { org: string; repos: number; prs: number; last_event: string };
+
+export async function webhookHealthByOrg(db: D1Like): Promise<WebhookOrgHealth[]> {
+  const res = await db
+    .prepare(
+      "SELECT substr(repo, 1, instr(repo, '/') - 1) AS org, COUNT(DISTINCT repo) AS repos, COUNT(*) AS prs, MAX(updated_at) AS last_event FROM open_prs GROUP BY org ORDER BY last_event DESC",
+    )
+    .bind()
+    .all<{ org: string; repos: number; prs: number; last_event: string }>();
+  return res.results ?? [];
+}
+
+export type WebhookRepoHealth = { repo: string; prs: number; last_event: string };
+
+export async function webhookHealthByRepo(db: D1Like, org: string): Promise<WebhookRepoHealth[]> {
+  const res = await db
+    .prepare(
+      "SELECT repo, COUNT(*) AS prs, MAX(updated_at) AS last_event FROM open_prs WHERE repo LIKE ? GROUP BY repo ORDER BY last_event DESC",
+    )
+    .bind(`${org.toLowerCase()}/%`)
+    .all<{ repo: string; prs: number; last_event: string }>();
+  return res.results ?? [];
+}
