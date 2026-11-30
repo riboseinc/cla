@@ -229,3 +229,23 @@ export async function webhookHealthByRepo(db: D1Like, org: string): Promise<Webh
     .all<{ repo: string; prs: number; last_event: string }>();
   return res.results ?? [];
 }
+
+/** The head sha this App last posted a cla/ribose verdict run for
+ *  (issue #148 backfill bookkeeping). Best-effort by the caller. */
+export async function markOpenPrEvaluated(db: D1Like, repo: string, pr: number, sha: string): Promise<void> {
+  await db
+    .prepare("UPDATE open_prs SET evaluated_sha = ? WHERE repo = ? AND pr = ?")
+    .bind(sha, repo.toLowerCase(), pr)
+    .run();
+}
+
+/** Indexed PR heads whose required check has not been posted yet: the
+ *  backfill pass's work list. evaluated_sha != head_sha covers both
+ *  never-evaluated rows and rows re-pushed since the last verdict. */
+export async function openPrsNeedingCheck(db: D1Like, limit: number): Promise<Array<{ repo: string; pr: number; installation_id: number; head_sha: string }>> {
+  const res = await db
+    .prepare("SELECT repo, pr, installation_id, head_sha FROM open_prs WHERE head_sha IS NOT NULL AND (evaluated_sha IS NULL OR evaluated_sha != head_sha) ORDER BY updated_at DESC LIMIT ?")
+    .bind(limit)
+    .all<{ repo: string; pr: number; installation_id: number; head_sha: string }>();
+  return res.results ?? [];
+}
