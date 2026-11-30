@@ -61,9 +61,16 @@ export async function readSessionCookie(secret: string, cookie: string | undefin
   }
 }
 
-/** One-time binding state for the dual OAuth dance (signed, short-lived). */
+/** One-time binding state for the dual OAuth dance (signed, short-lived).
+ *  The time bound lives HERE, in the signed payload — the cookie itself
+ *  ships as a SESSION cookie (no Max-Age), because Safari's ITP purges
+ *  persistent cookies set inside cross-site redirect chains, which is
+ *  exactly where this one lives (issue: the "always expired" Safari
+ *  sign-in). 30 minutes: two OAuth round-trips with a human between. */
+export const STATE_TTL_SECONDS = 1800;
+
 export async function makeStateCookie(secret: string, value: Record<string, string>, now: number): Promise<string> {
-  const payload = { ...value, exp: Math.floor(now / 1000) + 600 };
+  const payload = { ...value, exp: Math.floor(now / 1000) + STATE_TTL_SECONDS };
   const body = b64UrlEncode(encoder.encode(JSON.stringify(payload)));
   return `${body}.${await hmac(secret, body)}`;
 }

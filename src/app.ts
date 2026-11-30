@@ -309,9 +309,11 @@ export function createApp(env: Env, overrides?: { fetcher?: FetchLike; now?: () 
   if (env.OIDC_CLIENT_SECRET && env.GITHUB_APP_CLIENT_ID && env.GITHUB_APP_CLIENT_SECRET) {
     const cookieOpts = (maxAge: number) => `; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=${maxAge}`;
     // The sign-in flow cookie spans TWO OAuth round-trips (GitHub App then
-    // Ribose ID) with a human between them — retries on the identity
-    // page easily eat 10 minutes. 30 minutes, HMAC-signed, single-use.
-    const FLOW_TTL = 1800;
+    // Ribose ID) with a human between them. It ships as a SESSION cookie
+    // (no Max-Age): Safari's ITP purges persistent cookies set inside
+    // cross-site redirect chains, which silenced every sign-in there.
+    // The time bound is enforced inside the signed payload (30 min).
+    const flowCookieOpts = "; Path=/; HttpOnly; Secure; SameSite=Lax";
     const signInExpired = (c: { redirect: (url: string, status?: 303) => Response }) =>
       c.redirect(`${portalBase}/?signin=expired`, 303);
     // The CSRF token is the double-submit's readable half: the page's own
@@ -329,7 +331,7 @@ export function createApp(env: Env, overrides?: { fetcher?: FetchLike; now?: () 
       const auth = await authorizationRequest(discovery, identity.clientId, `${portalBase}/callback/ribose`, randomToken);
       const prior = await readStateCookie(env.OIDC_CLIENT_SECRET!, c.req.header("cookie")?.split(";").find((x) => x.trim().startsWith("cla_flow="))?.split("=").slice(1).join("="), now());
       const carry = prior && (prior["flow"] === "ribose" || prior["flow"] === "github") ? { ...(prior["next"] ? { next: prior["next"] } : {}), ...(prior["tlogin"] ? { tlogin: prior["tlogin"] } : {}) } : {};
-      c.header("Set-Cookie", `cla_flow=${await makeStateCookie(env.OIDC_CLIENT_SECRET!, { flow: "ribose", state: auth.state, verifier: auth.verifier, ...carry }, now())}${cookieOpts(FLOW_TTL)}`);
+      c.header("Set-Cookie", `cla_flow=${await makeStateCookie(env.OIDC_CLIENT_SECRET!, { flow: "ribose", state: auth.state, verifier: auth.verifier, ...carry }, now())}${flowCookieOpts}`);
       return c.redirect(auth.url.toString());
     });
 
@@ -340,7 +342,7 @@ export function createApp(env: Env, overrides?: { fetcher?: FetchLike; now?: () 
       // before the page rendered) into the fresh round.
       const prior = await readStateCookie(env.OIDC_CLIENT_SECRET!, c.req.header("cookie")?.split(";").find((x) => x.trim().startsWith("cla_flow="))?.split("=").slice(1).join("="), now());
       const carry = prior && prior["flow"] === "github" ? { ...(prior["next"] ? { next: prior["next"] } : {}), ...(prior["tlogin"] ? { tlogin: prior["tlogin"] } : {}) } : {};
-      c.header("Set-Cookie", `cla_flow=${await makeStateCookie(env.OIDC_CLIENT_SECRET!, { flow: "github", state, ...carry }, now())}${cookieOpts(FLOW_TTL)}`);
+      c.header("Set-Cookie", `cla_flow=${await makeStateCookie(env.OIDC_CLIENT_SECRET!, { flow: "github", state, ...carry }, now())}${flowCookieOpts}`);
       return c.redirect(url.toString());
     });
 
@@ -349,6 +351,7 @@ export function createApp(env: Env, overrides?: { fetcher?: FetchLike; now?: () 
       const code = c.req.query("code");
       const state = c.req.query("state");
       if (!flow || flow["flow"] !== "github" || !code || !state || state !== flow["state"]) {
+        console.error("callback/github state guard", JSON.stringify({ flowCookieCount: (c.req.header("cookie") ?? "").split("cla_flow=").length - 1, hasFlow: !!flow, flowKind: flow?.["flow"], hasCode: !!code, hasState: !!state, stateMatched: flow ? state === flow["state"] : false }));
         // A human is on the other end of this link: the expired/tampered
         // state lands them on the landing page (with the marker for a
         // banner) instead of a raw JSON body.
@@ -360,7 +363,7 @@ export function createApp(env: Env, overrides?: { fetcher?: FetchLike; now?: () 
       const discovery = await discover(identity.issuer, identityFetcher, now());
       const redirectUri = `${portalBase}/callback/ribose`;
       const auth = await authorizationRequest(discovery, identity.clientId, redirectUri, randomToken);
-      c.header("Set-Cookie", `cla_flow=${await makeStateCookie(env.OIDC_CLIENT_SECRET!, { flow: "ribose", state: auth.state, verifier: auth.verifier, ghLogin: user.login.toLowerCase(), ghId: String(user.id), ...(user.name ? { ghName: user.name } : {}), ...(flow["next"] ? { next: flow["next"] } : {}), ...(flow["tlogin"] ? { tlogin: flow["tlogin"] } : {}) }, now())}${cookieOpts(FLOW_TTL)}`);
+      c.header("Set-Cookie", `cla_flow=${await makeStateCookie(env.OIDC_CLIENT_SECRET!, { flow: "ribose", state: auth.state, verifier: auth.verifier, ghLogin: user.login.toLowerCase(), ghId: String(user.id), ...(user.name ? { ghName: user.name } : {}), ...(flow["next"] ? { next: flow["next"] } : {}), ...(flow["tlogin"] ? { tlogin: flow["tlogin"] } : {}) }, now())}${flowCookieOpts}`);
       return c.redirect(auth.url.toString());
     });
 
@@ -370,8 +373,12 @@ export function createApp(env: Env, overrides?: { fetcher?: FetchLike; now?: () 
       const flow = await readStateCookie(env.OIDC_CLIENT_SECRET!, readCookie("cla_flow"), now());
       const code = c.req.query("code");
       if (!flow || flow["flow"] !== "ribose" || !code) {
+        console.error("callback/ribose state guard", JSON.stringify({ cookieHeader: !!c.req.header("cookie"), flowCookieCount: (c.req.header("cookie") ?? "").split("cla_flow=").length - 1, hasFlow: !!flow, flowKind: flow?.["flow"], hasCode: !!code }));
         return signInExpired(c);
       }
+      // TEMP DIAGNOSTIC (2026-11-30): the unexplained 500 on this
+      // callback — surface the real exception until root-caused.
+      try {
       const discovery = await discover(identity.issuer, identityFetcher, now());
       const idToken = await exchangeCode(discovery, identity.clientId, env.OIDC_CLIENT_SECRET!, `${portalBase}/callback/ribose`, code, flow["verifier"]!, identityFetcher);
       const claims = await verifyIdToken(discovery, idToken, identity.issuer, identity.clientId, identityFetcher, now());
@@ -426,6 +433,10 @@ export function createApp(env: Env, overrides?: { fetcher?: FetchLike; now?: () 
         return c.json({ error: "only the committer may complete this signature" }, 403);
       }
       return c.redirect(`${portalBase}${flow["next"] ?? "/agreements"}`);
+      } catch (e) {
+        console.error("callback/ribose failed", (e as Error).stack ?? String(e));
+        return c.json({ error: "callback/ribose failed", detail: (e as Error).message }, 500);
+      }
     });
 
     app.get("/logout", (c) => {
@@ -677,7 +688,7 @@ export function createApp(env: Env, overrides?: { fetcher?: FetchLike; now?: () 
       // carry the completion binding in the flow cookie so the GitHub
       // round continues it.
       const state = randomToken();
-      c.header("Set-Cookie", `cla_flow=${await makeStateCookie(env.OIDC_CLIENT_SECRET!, { flow: "github", state, next: "/icla", tlogin: tokenData.login }, now())}${cookieOpts(FLOW_TTL)}`);
+      c.header("Set-Cookie", `cla_flow=${await makeStateCookie(env.OIDC_CLIENT_SECRET!, { flow: "github", state, next: "/icla", tlogin: tokenData.login }, now())}${flowCookieOpts}`);
       return c.redirect(`${portalBase}/icla`);
     });
 
