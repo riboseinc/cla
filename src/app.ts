@@ -386,6 +386,10 @@ export function createApp(env: Env, overrides?: { fetcher?: FetchLike; now?: () 
       if (!flow || flow["flow"] !== "ribose" || !code) {
         return signInExpired(c);
       }
+      // Any failure past the guard is logged with its stack (the Worker
+      // tail is the diagnostic record) and answered honestly — a bare
+      // 500 page, never a fake success.
+      try {
       const discovery = await discover(identity.issuer, identityFetcher, now());
       const idToken = await exchangeCode(discovery, identity.clientId, env.OIDC_CLIENT_SECRET!, `${portalBase}/callback/ribose`, code, flow["verifier"]!, identityFetcher);
       const claims = await verifyIdToken(discovery, idToken, identity.issuer, identity.clientId, identityFetcher, now());
@@ -449,6 +453,13 @@ export function createApp(env: Env, overrides?: { fetcher?: FetchLike; now?: () 
           `<p style="font:16px/1.6 system-ui,sans-serif;padding:2rem">Signed in as <strong>${ghLogin}</strong> — continuing…` +
           ` <a href="${dest}" style="color:#0366d6">Continue</a></p>`,
       );
+      } catch (e) {
+        console.error("callback/ribose failed", (e as Error).stack ?? String(e));
+        return c.html(
+          `<!doctype html><meta charset="utf-8"><title>Sign-in failed — Ribose CLA</title>` +
+            `<p style="font:16px/1.6 system-ui,sans-serif;padding:2rem">The sign-in could not complete. <a href="/signin/ribose" style="color:#0366d6">Start over</a>.</p>`,
+        );
+      }
     });
 
     app.get("/logout", (c) => {
