@@ -293,12 +293,11 @@ describe("/icla/complete", () => {
     const token = await signCompletionToken("op-secret", { repo: "r", pr: 1, login: "stranger" }, Date.now());
     const res = await app().request(`/icla/complete?t=${token}`);
     expect(res.status).toBe(302);
-    expect(res.headers.get("location")).toContain("/icla");
+    // cookie-free carry: the completion binding rides as sign-in query
+    // params, folded into the signed state envelope by /signin/*
+    expect(res.headers.get("location")).toBe(`https://${GENERATED_CONFIG.instance.portalHost}/icla?next=/icla&tlogin=stranger`);
     expect(res.headers.get("location")).not.toContain("github.com");
-    const flow = res.headers.getSetCookie().find((c) => c.startsWith("cla_flow="))!.split(";")[0]!.split("=").slice(1).join(".");
-    const decoded = Buffer.from(flow.split(".")[0]!.replace(/-/g, "+").replace(/_/g, "/"), "base64").toString();
-    expect(decoded).toContain('"next":"/icla"');
-    expect(decoded).toContain('"tlogin":"stranger"');
+    expect(res.headers.getSetCookie().some((c) => c.startsWith("cla_flow="))).toBe(false);
   });
 });
 

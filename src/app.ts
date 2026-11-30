@@ -313,7 +313,18 @@ export function createApp(env: Env, overrides?: { fetcher?: FetchLike; now?: () 
     // (no Max-Age): Safari's ITP purges persistent cookies set inside
     // cross-site redirect chains, which silenced every sign-in there.
     // The time bound is enforced inside the signed payload (30 min).
-    const flowCookieOpts = "; Path=/; HttpOnly; Secure; SameSite=Lax";
+    // The sign-in dance carries ALL flow context in the OAuth `state`
+    // parameter itself: an HMAC-signed envelope (session secret; same
+    // construction as the state cookie it replaces) — flow kind, PKCE
+    // verifier, and any completion carry. NO COOKIES anywhere in the
+    // dance: Safari's bounce-tracking defense purges the entire cookie
+    // jar of a site whose decorated callback URLs (?code=&state=)
+    // redirect away instantly, which silently killed every cookie-borne
+    // flow there. The envelope rides the URL, is tamper-proof, and
+    // expires in 30 minutes. The PKCE verifier transits GitHub's
+    // authorize page inside it — the exchange still requires the client
+    // secret, so the verifier alone grants nothing.
+    const validNext = (v: string | undefined) => (v && /^\/[A-Za-z0-9/_-]*$/.test(v) ? v : undefined);
     const signInExpired = (c: { redirect: (url: string, status?: 303) => Response }) =>
       c.redirect(`${portalBase}/?signin=expired`, 303);
     // The CSRF token is the double-submit's readable half: the page's own
@@ -326,32 +337,32 @@ export function createApp(env: Env, overrides?: { fetcher?: FetchLike; now?: () 
       // proved. One standard sign-in consent, no App authorization
       // screen; the dual flow (/signin/github) keeps the portal-owned
       // re-proof for those who want it.
-      const state = randomToken();
       const discovery = await discover(identity.issuer, identityFetcher, now());
       const auth = await authorizationRequest(discovery, identity.clientId, `${portalBase}/callback/ribose`, randomToken);
-      const prior = await readStateCookie(env.OIDC_CLIENT_SECRET!, c.req.header("cookie")?.split(";").find((x) => x.trim().startsWith("cla_flow="))?.split("=").slice(1).join("="), now());
-      const carry = prior && (prior["flow"] === "ribose" || prior["flow"] === "github") ? { ...(prior["next"] ? { next: prior["next"] } : {}), ...(prior["tlogin"] ? { tlogin: prior["tlogin"] } : {}) } : {};
-      c.header("Set-Cookie", `cla_flow=${await makeStateCookie(env.OIDC_CLIENT_SECRET!, { flow: "ribose", state: auth.state, verifier: auth.verifier, ...carry }, now())}${flowCookieOpts}`);
+      const next = validNext(c.req.query("next"));
+      const tlogin = c.req.query("tlogin");
+      const state = await makeStateCookie(env.OIDC_CLIENT_SECRET!, { flow: "ribose", verifier: auth.verifier, ...(next ? { next } : {}), ...(tlogin ? { tlogin } : {}) }, now());
+      auth.url.searchParams.set("state", state);
       return c.redirect(auth.url.toString());
     });
 
     app.get("/signin/github", async (c) => {
-      const state = randomToken();
-      const url = githubAuthorizeUrl(env.GITHUB_APP_CLIENT_ID!, `${portalBase}/callback/github`, state);
       // Carry any pending flow context (a completion link set next/tlogin
-      // before the page rendered) into the fresh round.
-      const prior = await readStateCookie(env.OIDC_CLIENT_SECRET!, c.req.header("cookie")?.split(";").find((x) => x.trim().startsWith("cla_flow="))?.split("=").slice(1).join("="), now());
-      const carry = prior && prior["flow"] === "github" ? { ...(prior["next"] ? { next: prior["next"] } : {}), ...(prior["tlogin"] ? { tlogin: prior["tlogin"] } : {}) } : {};
-      c.header("Set-Cookie", `cla_flow=${await makeStateCookie(env.OIDC_CLIENT_SECRET!, { flow: "github", state, ...carry }, now())}${flowCookieOpts}`);
+      // before the page rendered) into the fresh round — via the query
+      // string the page's own sign-in links pass through.
+      const next = validNext(c.req.query("next"));
+      const tlogin = c.req.query("tlogin");
+      const url = githubAuthorizeUrl(env.GITHUB_APP_CLIENT_ID!, `${portalBase}/callback/github`, "unused");
+      const state = await makeStateCookie(env.OIDC_CLIENT_SECRET!, { flow: "github", ...(next ? { next } : {}), ...(tlogin ? { tlogin } : {}) }, now());
+      url.searchParams.set("state", state);
       return c.redirect(url.toString());
     });
 
     app.get("/callback/github", async (c) => {
-      const flow = await readStateCookie(env.OIDC_CLIENT_SECRET!, c.req.header("cookie")?.split(";").find((x) => x.trim().startsWith("cla_flow="))?.split("=").slice(1).join("="), now());
       const code = c.req.query("code");
       const state = c.req.query("state");
-      if (!flow || flow["flow"] !== "github" || !code || !state || state !== flow["state"]) {
-        console.error("callback/github state guard", JSON.stringify({ flowCookieCount: (c.req.header("cookie") ?? "").split("cla_flow=").length - 1, hasFlow: !!flow, flowKind: flow?.["flow"], hasCode: !!code, hasState: !!state, stateMatched: flow ? state === flow["state"] : false }));
+      const flow = await readStateCookie(env.OIDC_CLIENT_SECRET!, state, now());
+      if (!flow || flow["flow"] !== "github" || !code) {
         // A human is on the other end of this link: the expired/tampered
         // state lands them on the landing page (with the marker for a
         // banner) instead of a raw JSON body.
@@ -359,26 +370,22 @@ export function createApp(env: Env, overrides?: { fetcher?: FetchLike; now?: () 
       }
       const token = await exchangeGithubCode(env.GITHUB_APP_CLIENT_ID!, env.GITHUB_APP_CLIENT_SECRET!, code, `${portalBase}/callback/github`, state, fetcher);
       const user = await fetchGithubUser(token, fetcher);
-      // Handle proven — now the identity round (JIT via GitHub upstream).
+      // Handle proven — now the identity round (JIT via GitHub upstream),
+      // carrying the proven handle inside the new envelope.
       const discovery = await discover(identity.issuer, identityFetcher, now());
-      const redirectUri = `${portalBase}/callback/ribose`;
-      const auth = await authorizationRequest(discovery, identity.clientId, redirectUri, randomToken);
-      c.header("Set-Cookie", `cla_flow=${await makeStateCookie(env.OIDC_CLIENT_SECRET!, { flow: "ribose", state: auth.state, verifier: auth.verifier, ghLogin: user.login.toLowerCase(), ghId: String(user.id), ...(user.name ? { ghName: user.name } : {}), ...(flow["next"] ? { next: flow["next"] } : {}), ...(flow["tlogin"] ? { tlogin: flow["tlogin"] } : {}) }, now())}${flowCookieOpts}`);
+      const auth = await authorizationRequest(discovery, identity.clientId, `${portalBase}/callback/ribose`, randomToken);
+      const riboseState = await makeStateCookie(env.OIDC_CLIENT_SECRET!, { flow: "ribose", verifier: auth.verifier, ghLogin: user.login.toLowerCase(), ghId: String(user.id), ...(user.name ? { ghName: user.name } : {}), ...(flow["next"] ? { next: flow["next"] } : {}), ...(flow["tlogin"] ? { tlogin: flow["tlogin"] } : {}) }, now());
+      auth.url.searchParams.set("state", riboseState);
       return c.redirect(auth.url.toString());
     });
 
     app.get("/callback/ribose", async (c) => {
-      const cookieHeader = c.req.header("cookie") ?? "";
-      const readCookie = (name: string) => cookieHeader.split(";").find((x) => x.trim().startsWith(`${name}=`))?.split("=").slice(1).join("=");
-      const flow = await readStateCookie(env.OIDC_CLIENT_SECRET!, readCookie("cla_flow"), now());
       const code = c.req.query("code");
+      const state = c.req.query("state");
+      const flow = await readStateCookie(env.OIDC_CLIENT_SECRET!, state, now());
       if (!flow || flow["flow"] !== "ribose" || !code) {
-        console.error("callback/ribose state guard", JSON.stringify({ cookieHeader: !!c.req.header("cookie"), flowCookieCount: (c.req.header("cookie") ?? "").split("cla_flow=").length - 1, hasFlow: !!flow, flowKind: flow?.["flow"], hasCode: !!code }));
         return signInExpired(c);
       }
-      // TEMP DIAGNOSTIC (2026-11-30): the unexplained 500 on this
-      // callback — surface the real exception until root-caused.
-      try {
       const discovery = await discover(identity.issuer, identityFetcher, now());
       const idToken = await exchangeCode(discovery, identity.clientId, env.OIDC_CLIENT_SECRET!, `${portalBase}/callback/ribose`, code, flow["verifier"]!, identityFetcher);
       const claims = await verifyIdToken(discovery, idToken, identity.issuer, identity.clientId, identityFetcher, now());
@@ -427,16 +434,21 @@ export function createApp(env: Env, overrides?: { fetcher?: FetchLike; now?: () 
       const csrf = newCsrfToken();
       c.header("Set-Cookie", `${SESSION_COOKIE}=${await makeSessionCookie(env.OIDC_CLIENT_SECRET!, { sub: claims.sub, login: ghLogin, githubId, ...(ghName ? { name: ghName } : {}), email: typeof claims.email === "string" ? claims.email : undefined, emailVerified: claims.email_verified === true }, now())}${cookieOpts(8 * 3600)}`);
       c.header("Set-Cookie", `${CSRF_COOKIE}=${csrf}${csrfCookieOpts(8 * 3600)}`, { append: true });
-      c.header("Set-Cookie", `cla_flow=; Path=/; HttpOnly; Max-Age=0`, { append: true });
       // a completion flow insists the proven handle is the invited login
       if (flow["tlogin"] && flow["tlogin"] !== ghLogin) {
         return c.json({ error: "only the committer may complete this signature" }, 403);
       }
-      return c.redirect(`${portalBase}${flow["next"] ?? "/agreements"}`);
-      } catch (e) {
-        console.error("callback/ribose failed", (e as Error).stack ?? String(e));
-        return c.json({ error: "callback/ribose failed", detail: (e as Error).message }, 500);
-      }
+      // Land on a REAL page, not another redirect: Safari's bounce
+      // tracking defense purges site cookies for decorated URLs that
+      // redirect away instantly — ending the chain on a genuine 200 page
+      // is what makes the session cookie stick. The page hands off.
+      const dest = `${portalBase}${flow["next"] ?? "/agreements"}`;
+      return c.html(
+        `<!doctype html><meta charset="utf-8"><title>Signed in — Ribose CLA</title>` +
+          `<meta http-equiv="refresh" content="1;url=${dest}">` +
+          `<p style="font:16px/1.6 system-ui,sans-serif;padding:2rem">Signed in as <strong>${ghLogin}</strong> — continuing…` +
+          ` <a href="${dest}" style="color:#0366d6">Continue</a></p>`,
+      );
     });
 
     app.get("/logout", (c) => {
@@ -685,11 +697,10 @@ export function createApp(env: Env, overrides?: { fetcher?: FetchLike; now?: () 
       if (session && session.login === tokenData.login) return c.redirect(`${portalBase}/icla`);
       // The paper comes BEFORE the handoff (SOTA: frame the document
       // first): land on /icla — the agreement renders pre-sign-in — and
-      // carry the completion binding in the flow cookie so the GitHub
-      // round continues it.
-      const state = randomToken();
-      c.header("Set-Cookie", `cla_flow=${await makeStateCookie(env.OIDC_CLIENT_SECRET!, { flow: "github", state, next: "/icla", tlogin: tokenData.login }, now())}${flowCookieOpts}`);
-      return c.redirect(`${portalBase}/icla`);
+      // carry the completion binding as sign-in query params (cookie-free:
+      // Safari purges cookie jars on bounce-shaped callbacks), where the
+      // sign-in envelope picks them up.
+      return c.redirect(`${portalBase}/icla?next=/icla&tlogin=${encodeURIComponent(tokenData.login)}`);
     });
 
     // ---- OCLA self-service + PoC console (docs/design.md §4, issue #7) ----
