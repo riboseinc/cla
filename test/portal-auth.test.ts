@@ -96,19 +96,20 @@ describe("portal auth: the dual flow", () => {
     const r1 = await app.request("/signin/github");
     expect(r1.status).toBe(302);
     expect(r1.headers.get("location")).toContain("https://github.com/login/oauth/authorize");
-    expect(r1.headers.get("set-cookie")).toContain("cla_flow=");
+    // NO flow cookie: the whole binding travels in the signed state envelope
+    expect(r1.headers.get("set-cookie") ?? "").not.toContain("cla_flow=");
 
     const cb = new URL(r1.headers.get("location")!);
-    const r2 = await app.request(`/callback/github?code=abc&state=${cb.searchParams.get("state")}`, { headers: { cookie: `cla_flow=${cookieOf(r1, "cla_flow")}` } });
+    const envelope = cb.searchParams.get("state")!;
+    const r2 = await app.request(`/callback/github?code=abc&state=${encodeURIComponent(envelope)}`);
     expect(r2.status).toBe(302);
     expect(r2.headers.get("location")).toContain(`${ISSUER}/authorize`);
     const authUrl = new URL(r2.headers.get("location")!);
     expect(authUrl.searchParams.get("client_id")).toBe(CLIENT_ID);
     expect(authUrl.searchParams.get("code_challenge_method")).toBe("S256");
     expect(authUrl.searchParams.get("scope")).toBe("openid email");
-    const flowCookie = cookieOf(r2, "cla_flow")!;
-    const flowPayload = Buffer.from(flowCookie.split(".")[0]!, "base64url").toString();
-    expect(flowPayload).toContain("ghLogin"); // handle carried forward, signed
+    const flowEnvelope = Buffer.from(authUrl.searchParams.get("state")!.split(".")[0]!, "base64url").toString();
+    expect(flowEnvelope).toContain("ghLogin"); // handle carried forward, signed
     const tokenCall = fx.calls.find((c) => c.url === "https://github.com/login/oauth/access_token");
     expect(new URLSearchParams(tokenCall!.body as string).get("client_secret")).toBe("gh-secret"); // the App's secret
   });
@@ -117,12 +118,14 @@ describe("portal auth: the dual flow", () => {
     const app = createApp(ENV(pem), { fetcher: fx.fetcher });
     const r1 = await app.request("/signin/github");
     const cb = new URL(r1.headers.get("location")!);
-    const r2 = await app.request(`/callback/github?code=abc&state=${cb.searchParams.get("state")}`, { headers: { cookie: `cla_flow=${cookieOf(r1, "cla_flow")}` } });
+    const r2 = await app.request(`/callback/github?code=abc&state=${encodeURIComponent(cb.searchParams.get("state")!)}`);
     const authUrl = new URL(r2.headers.get("location")!);
-    const r3 = await app.request(`/callback/ribose?code=oidc-code&state=${authUrl.searchParams.get("state")}`, { headers: { cookie: `cla_flow=${cookieOf(r2, "cla_flow")}` } });
+    const r3 = await app.request(`/callback/ribose?code=oidc-code&state=${encodeURIComponent(authUrl.searchParams.get("state")!)}`);
 
-    expect(r3.status).toBe(302);
-    expect(r3.headers.get("location")).toBe(`${PORTAL}/agreements`);
+    // the chain ends on a REAL page (Safari's bounce defense purges
+    // cookies on redirect-only callbacks): HTML 200, session cookie set
+    expect(r3.status).toBe(200);
+    expect((await r3.text())).toContain("Signed in as");
     const session = cookieOf(r3, SESSION_COOKIE);
     expect(session).toBeDefined();
 
@@ -149,13 +152,13 @@ describe("portal auth: the dual flow", () => {
     const runFlow = async () => {
       const r1 = await app.request("/signin/github");
       const cb = new URL(r1.headers.get("location")!);
-      const r2 = await app.request(`/callback/github?code=abc&state=${cb.searchParams.get("state")}`, { headers: { cookie: `cla_flow=${cookieOf(r1, "cla_flow")}` } });
+      const r2 = await app.request(`/callback/github?code=abc&state=${encodeURIComponent(cb.searchParams.get("state")!)}`);
       const authUrl = new URL(r2.headers.get("location")!);
-      return app.request(`/callback/ribose?code=oidc-code&state=${authUrl.searchParams.get("state")}`, { headers: { cookie: `cla_flow=${cookieOf(r2, "cla_flow")}` } });
+      return app.request(`/callback/ribose?code=oidc-code&state=${encodeURIComponent(authUrl.searchParams.get("state")!)}`);
     };
 
     const linkPuts = () => fx.calls.filter((c) => c.method === "PUT" && c.url.includes("/contents/link/"));
-    expect((await runFlow()).status).toBe(302);
+    expect((await runFlow()).status).toBe(200);
     expect(linkPuts()).toHaveLength(1);
 
     // the first record is in the data repo at the second sign-in
@@ -169,7 +172,7 @@ describe("portal auth: the dual flow", () => {
       }, { status: 200 }),
     );
 
-    expect((await runFlow()).status).toBe(302);
+    expect((await runFlow()).status).toBe(200);
     expect(linkPuts()).toHaveLength(1); // no duplicate
   });
 
@@ -181,18 +184,17 @@ describe("portal auth: the dual flow", () => {
     expect(cookieOf(r, SESSION_COOKIE)).toBeUndefined();
   });
 
-  it("the flow cookie is a SESSION cookie with a 30-minute signed payload", async () => {
+  it("the flow binding rides the signed state envelope: 30-minute payload, no cookies", async () => {
     const app = createApp(ENV(pem), { fetcher: fx.fetcher });
     const r1 = await app.request("/signin/github");
-    const flowCookie = cookieOf(r1, "cla_flow")!;
-    // Safari's ITP purges persistent cookies set in cross-site redirect
-    // chains — so the cookie carries NO Max-Age (session-scoped), and the
-    // time bound lives in the HMAC-signed payload: 30 minutes, not the
-    // old 10.
-    expect(r1.headers.get("set-cookie")).not.toContain("Max-Age");
-    const payload = JSON.parse(Buffer.from(flowCookie.split(".")[0]!, "base64url").toString());
-    expect(payload).toHaveProperty("state");
-    expect(payload.exp - payload.iat === undefined ? Math.abs(payload.exp - Math.floor(Date.now() / 1000) - 1800) : true).toBe(true);
+    // Safari's ITP/BTD purges cookies set inside cross-site redirect
+    // chains — so the dance carries NO flow cookie at all: the whole
+    // binding travels in the HMAC-signed state envelope, 30 minutes.
+    expect(r1.headers.get("set-cookie") ?? "").not.toContain("cla_flow=");
+    const authUrl = new URL(r1.headers.get("location")!);
+    const envelope = authUrl.searchParams.get("state")!;
+    const payload = JSON.parse(Buffer.from(envelope.split(".")[0]!, "base64url").toString());
+    expect(payload).toMatchObject({ flow: "github" });
     expect(payload.exp).toBeGreaterThan(Math.floor(Date.now() / 1000) + 1700);
     expect(payload.exp).toBeLessThan(Math.floor(Date.now() / 1000) + 1900);
   });
@@ -292,8 +294,10 @@ describe("portal auth: the identity-first flow", () => {
     expect(fx.calls.some((c) => c.url === "https://github.com/login/oauth/access_token")).toBe(false);
 
     const authUrl = new URL(r1.headers.get("location")!);
-    const r2 = await app.request(`/callback/ribose?code=oidc-code&state=${authUrl.searchParams.get("state")}`, { headers: { cookie: `cla_flow=${cookieOf(r1, "cla_flow")}` } });
-    expect(r2.status).toBe(302);
+    const r2 = await app.request(`/callback/ribose?code=oidc-code&state=${encodeURIComponent(authUrl.searchParams.get("state")!)}`);
+    // the chain ends on the HTML interstitial (bounce-defense-safe landing)
+    expect(r2.status).toBe(200);
+    expect((await r2.text())).toContain("Signed in as");
     const session = cookieOf(r2, SESSION_COOKIE);
     expect(session).toBeDefined();
 
