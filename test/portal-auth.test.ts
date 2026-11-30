@@ -181,14 +181,20 @@ describe("portal auth: the dual flow", () => {
     expect(cookieOf(r, SESSION_COOKIE)).toBeUndefined();
   });
 
-  it("the flow cookie survives 30 minutes: a slow identity round-trip no longer kills the state", async () => {
+  it("the flow cookie is a SESSION cookie with a 30-minute signed payload", async () => {
     const app = createApp(ENV(pem), { fetcher: fx.fetcher });
     const r1 = await app.request("/signin/github");
     const flowCookie = cookieOf(r1, "cla_flow")!;
-    // the cookie's payload is valid well past the old 10-minute TTL
+    // Safari's ITP purges persistent cookies set in cross-site redirect
+    // chains — so the cookie carries NO Max-Age (session-scoped), and the
+    // time bound lives in the HMAC-signed payload: 30 minutes, not the
+    // old 10.
+    expect(r1.headers.get("set-cookie")).not.toContain("Max-Age");
     const payload = JSON.parse(Buffer.from(flowCookie.split(".")[0]!, "base64url").toString());
     expect(payload).toHaveProperty("state");
-    expect(r1.headers.get("set-cookie")).toContain("Max-Age=1800");
+    expect(payload.exp - payload.iat === undefined ? Math.abs(payload.exp - Math.floor(Date.now() / 1000) - 1800) : true).toBe(true);
+    expect(payload.exp).toBeGreaterThan(Math.floor(Date.now() / 1000) + 1700);
+    expect(payload.exp).toBeLessThan(Math.floor(Date.now() / 1000) + 1900);
   });
 
   it("fail-closed: no identity secret -> the whole portal does not exist", async () => {
