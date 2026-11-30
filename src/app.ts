@@ -19,7 +19,7 @@ import { normalizeCommitEmail, emailChallengeHash, EMAIL_CHALLENGE_TTL_MS } from
 import { loadSnapshot, oclaForSlug } from "./store/load";
 import { makeListRecords } from "./store/github-store";
 import { kernelEditions } from "./config";
-import { d1, hasPendingRequest, requestJoin, pendingRequests, decideRequest, audit, createEmailChallenge, liveEmailChallenge, consumeEmailChallenge, upsertOpenPr, removeOpenPr, webhookHealthByOrg, webhookHealthByRepo } from "./store/db";
+import { d1, hasPendingRequest, requestJoin, pendingRequests, decideRequest, audit, createEmailChallenge, liveEmailChallenge, consumeEmailChallenge, upsertOpenPr, removeOpenPr, markOpenPrEvaluated, webhookHealthByOrg, webhookHealthByRepo } from "./store/db";
 import { verifyEvidence } from "./store/evidence";
 import { sha256Hex } from "./portal/oidc";
 import { sendMail, mailDeps } from "./notify/mail";
@@ -155,6 +155,16 @@ export function createApp(env: Env, overrides?: { fetcher?: FetchLike; now?: () 
             }
           }
           const r = await evaluatePullRequest(deps, { installationId: inst, repoFullName: repo, prNumber: number, headSha: sha });
+          // Backfill bookkeeping (issue #148): record the verdict head so
+          // the cron never re-posts for it. Best-effort — the verdict is
+          // already on GitHub either way, and the backfill self-heals.
+          if (r.handled && idb) {
+            try {
+              await markOpenPrEvaluated(idb, repo, number, sha);
+            } catch {
+              // bookkeeping is best-effort
+            }
+          }
           return c.json({ ok: true, outcome: r.outcome });
         }
         if (evt.event === "pull_request" && evt.action === "closed") {

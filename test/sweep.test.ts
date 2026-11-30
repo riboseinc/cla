@@ -2,6 +2,8 @@ import { describe, expect, it, beforeEach } from "vitest";
 import { createApp } from "../src/app";
 import { drainSweepStep, enqueueSweepFor } from "../src/enforcement/sweep";
 import { makeFixture, makeKeyPem, WEBHOOK_SECRET, hmacHex, signedBody, pullRequestPayload, type Fixture } from "./helpers";
+import { CHECK_NAME } from "../src/enforcement/checks";
+import type { FetchLike } from "../src/github/api";
 
 /**
  * The write-back sweep (issue #59): a record append queues the login;
@@ -122,5 +124,107 @@ describe("the sweep queue (issue #59)", () => {
     const ok = await app.request("/admin/sweep", { method: "POST", headers: { authorization: "Bearer ops-tok" } });
     expect(ok.status).toBe(200);
     expect(((await ok.json()) as Record<string, unknown>)["drained"]).toBe("stranger");
+  });
+});
+
+// ---- issue #148: the missing-check backfill ----
+
+import { backfillMissingChecks, BACKFILL_BATCH } from "../src/enforcement/sweep";
+import { upsertOpenPr, markOpenPrEvaluated, openPrsNeedingCheck } from "../src/store/db";
+
+describe("missing-check backfill (issue #148)", () => {
+  /** A D1 that actually models open_prs, so the bookkeeping roundtrip
+   *  and the needing-check query are exercised for real. */
+  function openPrsDb() {
+    const prs = new Map<string, { repo: string; pr: number; login: string; installation_id: number; head_sha: string | null; evaluated_sha: string | null }>();
+    return {
+      prs,
+      prepare(sql: string) {
+        return {
+          bind: (...v: unknown[]) => ({
+            run: async () => {
+              if (sql.startsWith("INSERT INTO open_prs")) {
+                prs.set(`${v[0]}#${v[1]}`, { repo: v[0] as string, pr: v[1] as number, login: v[2] as string, installation_id: v[3] as number, head_sha: v[4] as string | null, evaluated_sha: null });
+              }
+              if (sql.startsWith("UPDATE open_prs SET evaluated_sha")) {
+                const row = prs.get(`${v[1]}#${v[2]}`);
+                if (row) row.evaluated_sha = v[0] as string;
+              }
+            },
+            all: async <T>() => {
+              if (sql.includes("evaluated_sha IS NULL")) {
+                const limit = v[0] as number;
+                const results = [...prs.values()]
+                  .filter((r) => r.head_sha !== null && r.evaluated_sha !== r.head_sha)
+                  .slice(0, limit)
+                  .map((r) => ({ repo: r.repo, pr: r.pr, installation_id: r.installation_id, head_sha: r.head_sha as string }));
+                return { results: results as T[] };
+              }
+              return { results: [] as T[] };
+            },
+            first: async () => null,
+          }),
+        };
+      },
+    };
+  }
+
+  it("bookkeeping roundtrip: needing-check lists unevaluated heads and stops after marking", async () => {
+    const db = openPrsDb();
+    await upsertOpenPr(db as never, { repo: "metanorma/metanorma-iec", pr: 648, login: "someone", installationId: 42, headSha: "b33c02" });
+    const pending = await openPrsNeedingCheck(db as never, 10);
+    expect(pending).toEqual([{ repo: "metanorma/metanorma-iec", pr: 648, installation_id: 42, head_sha: "b33c02" }]);
+
+    await markOpenPrEvaluated(db as never, "metanorma/metanorma-iec", 648, "b33c02");
+    expect(await openPrsNeedingCheck(db as never, 10)).toEqual([]);
+
+    // a re-push (new head sha) re-enters the work list; the old sha does not
+    await upsertOpenPr(db as never, { repo: "metanorma/metanorma-iec", pr: 648, login: "someone", installationId: 42, headSha: "new-sha" });
+    expect(await openPrsNeedingCheck(db as never, 10)).toEqual([{ repo: "metanorma/metanorma-iec", pr: 648, installation_id: 42, head_sha: "new-sha" }]);
+  });
+
+  it("backfills a head with no run, and only marks (never re-evaluates) a head that already reports", async () => {
+    const db = openPrsDb();
+    await upsertOpenPr(db as never, { repo: "metanorma/metanorma-iec", pr: 648, login: "someone", installationId: 42, headSha: "lost-sha" });
+    await upsertOpenPr(db as never, { repo: "metanorma/metanorma", pr: 700, login: "covered", installationId: 42, headSha: "reported-sha" });
+
+    const fx = makeFixture();
+    fx.routes.set("/repos/metanorma/metanorma-iec/pulls/648", () =>
+      Response.json({ head: { sha: "lost-sha" }, changed_files: 2, additions: 10, deletions: 1 }, { status: 200, headers: { "content-type": "application/json" } }),
+    );
+    fx.routes.set("/repos/metanorma/metanorma-iec/pulls/648/commits", () =>
+      Response.json([{ sha: "l1", author: { login: "someone", type: "User" }, commit: { author: { email: "s@x.example" } } }], { status: 200, headers: { "content-type": "application/json" } }),
+    );
+    const calls: Array<{ method: string; url: string }> = [];
+    const realFetcher = fx.fetcher;
+    const fetcher: FetchLike = async (url, init) => {
+      const u = new URL(url);
+      calls.push({ method: init?.method ?? "GET", url: u.pathname });
+      if (u.pathname.endsWith("/check-runs") && init?.method !== "POST" && u.searchParams.get("check_name")) {
+        // metanorma/metanorma's head already reports; the lost one doesn't
+        const reported = u.pathname.includes("/commits/reported-sha/");
+        return new Response(JSON.stringify({ total_count: reported ? 1 : 0, check_runs: reported ? [{ name: CHECK_NAME, conclusion: "success" }] : [] }), { status: 200, headers: { "content-type": "application/json" } });
+      }
+      return realFetcher(url, init);
+    };
+    const env = { OPS_TOKEN: "t", GITHUB_APP_ID: "1", APP_PRIVATE_KEY: pem, WEBHOOK_SECRET: "w", OIDC_CLIENT_SECRET: "op-secret", DB: db as unknown as D1Database };
+    const r = await backfillMissingChecks(env as never, fetcher);
+
+    expect(r.probed.sort()).toEqual(["metanorma/metanorma#700", "metanorma/metanorma-iec#648"]);
+    expect(r.evaluated).toHaveLength(1);
+    expect(r.evaluated[0]).toContain("metanorma/metanorma-iec#648");
+    expect(r.marked).toEqual(["metanorma/metanorma#700"]);
+
+    // the lost head got a real verdict run through the same kernel path
+    const posted = fx.calls.filter((c) => c.method === "POST" && c.url.endsWith("/repos/metanorma/metanorma-iec/check-runs"));
+    expect(posted).toHaveLength(1);
+    expect(posted[0]!.body).toMatchObject({ head_sha: "lost-sha", conclusion: expect.any(String) });
+    // and the bookkeeping now considers both done
+    expect(await openPrsNeedingCheck(db as never, 10)).toEqual([]);
+    void calls;
+  });
+
+  it("batch is bounded", () => {
+    expect(BACKFILL_BATCH).toBeLessThanOrEqual(10);
   });
 });

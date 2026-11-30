@@ -2,7 +2,7 @@ import { GENERATED_CONFIG } from "../generated/config";
 import { TOKEN_CACHE, ETAG_CACHE } from "../cache";
 import { GithubApi } from "../github/api";
 import { portalApi } from "../portal/helpers";
-import { claimSweep, completeSweep, saveSweepCursor, enqueueSweep, openPrsForLogin, upsertOpenPr, type D1Like } from "../store/db";
+import { claimSweep, completeSweep, saveSweepCursor, enqueueSweep, openPrsForLogin, upsertOpenPr, markOpenPrEvaluated, openPrsNeedingCheck, type D1Like } from "../store/db";
 import type { Env } from "../env";
 import { evaluatePullRequest, type EnforcementDeps } from "./handler";
 import type { FetchLike } from "../github/api";
@@ -115,6 +115,51 @@ export async function sweepLogin(deps: EnforcementDeps, login: string, cursor: {
     }
   }
   return { cursor: null, evaluated, failed };
+}
+
+/** The missing-check backfill (issue #148): a required cla/ribose whose
+ *  run never materialized — a webhook lost inside a GitHub API storm,
+ *  past the redelivery horizon — leaves a protected PR deadlocked with
+ *  nothing to observe and nothing to retry. Each pass probes a bounded
+ *  batch of indexed heads whose verdict is not yet on record: a run
+ *  already there (any conclusion — visible beats absent) marks the row
+ *  done; a missing one is evaluated right here. Delivery luck stops
+ *  being load-bearing. */
+export const BACKFILL_BATCH = 6;
+
+export async function backfillMissingChecks(env: Env, fetcher: FetchLike = (url, init) => fetch(url, init)): Promise<{ probed: string[]; evaluated: string[]; marked: string[]; failed: string[] }> {
+  const db = env.DB;
+  if (!db) return { probed: [], evaluated: [], marked: [], failed: [] };
+  const rows = await openPrsNeedingCheck(db, BACKFILL_BATCH);
+  const api = portalApi(env, fetcher, () => Date.now());
+  const deps: EnforcementDeps = { api, config: GENERATED_CONFIG, attributionSecret: env.OIDC_CLIENT_SECRET };
+  const probed: string[] = [];
+  const evaluated: string[] = [];
+  const marked: string[] = [];
+  const failed: string[] = [];
+  for (const row of rows) {
+    const key = `${row.repo}#${row.pr}`;
+    probed.push(key);
+    try {
+      const existing = await deps.api.request(row.installation_id, "GET", `/repos/${row.repo}/commits/${row.head_sha}/check-runs?check_name=cla%2Fribose&per_page=1`);
+      const count = existing.status === 200 ? ((JSON.parse(existing.body) as { total_count?: number }).total_count ?? 0) : 0;
+      if (count > 0) {
+        // A verdict run already reports this head (any conclusion):
+        // only the bookkeeping lagged.
+        await markOpenPrEvaluated(db, row.repo, row.pr, row.head_sha);
+        marked.push(key);
+        continue;
+      }
+      const r = await evaluatePullRequest(deps, { installationId: row.installation_id, repoFullName: row.repo, prNumber: row.pr, headSha: row.head_sha });
+      if (r.handled) {
+        await markOpenPrEvaluated(db, row.repo, row.pr, row.head_sha);
+        evaluated.push(`${key} (${r.outcome})`);
+      }
+    } catch (e) {
+      failed.push(`${key}: ${(e as Error).message}`);
+    }
+  }
+  return { probed, evaluated, marked, failed };
 }
 
 /** One bounded drain step: claim the oldest queued login, sweep it,

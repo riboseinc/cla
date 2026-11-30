@@ -65,10 +65,18 @@ export default {
     return withCsp(await astroWorker.fetch(request, env, ctx));
   },
 
-  // The write-back sweep's cron tick (issue #59): one bounded drain
-  // step per invocation; the cursor persists in D1 between ticks.
+  // The cron tick: the write-back sweep's bounded drain step (issue
+  // #59), then the missing-check backfill (issue #148) — indexed heads
+  // whose required verdict never materialized (lost webhook) get one
+  // posted here, so delivery luck is never load-bearing.
   async scheduled(controller, env, ctx) {
-    const { drainSweepStep } = await import("../src/enforcement/sweep");
-    ctx.waitUntil(drainSweepStep(env));
+    const { drainSweepStep, backfillMissingChecks } = await import("../src/enforcement/sweep");
+    ctx.waitUntil((async () => {
+      try {
+        await drainSweepStep(env);
+      } finally {
+        await backfillMissingChecks(env);
+      }
+    })());
   },
 };
