@@ -173,10 +173,22 @@ describe("portal auth: the dual flow", () => {
     expect(linkPuts()).toHaveLength(1); // no duplicate
   });
 
-  it("fail-closed: state cookie tampering -> 400", async () => {
+  it("fail-closed: state cookie tampering -> landing redirect (no session, no raw error)", async () => {
     const app = createApp(ENV(pem), { fetcher: fx.fetcher });
     const r = await app.request("/callback/github?code=abc&state=whatever", { headers: { cookie: "cla_flow=tampered.junk" } });
-    expect(r.status).toBe(400);
+    expect(r.status).toBe(303);
+    expect(r.headers.get("location")).toContain(`${PORTAL}/?signin=expired`);
+    expect(cookieOf(r, SESSION_COOKIE)).toBeUndefined();
+  });
+
+  it("the flow cookie survives 30 minutes: a slow identity round-trip no longer kills the state", async () => {
+    const app = createApp(ENV(pem), { fetcher: fx.fetcher });
+    const r1 = await app.request("/signin/github");
+    const flowCookie = cookieOf(r1, "cla_flow")!;
+    // the cookie's payload is valid well past the old 10-minute TTL
+    const payload = JSON.parse(Buffer.from(flowCookie.split(".")[0]!, "base64url").toString());
+    expect(payload).toHaveProperty("state");
+    expect(r1.headers.get("set-cookie")).toContain("Max-Age=1800");
   });
 
   it("fail-closed: no identity secret -> the whole portal does not exist", async () => {
