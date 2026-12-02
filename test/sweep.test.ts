@@ -228,3 +228,96 @@ describe("missing-check backfill (issue #148)", () => {
     expect(BACKFILL_BATCH).toBeLessThanOrEqual(10);
   });
 });
+
+// ---- the discovery walk (issue #148 recurrence): webhook-blind indexing ----
+
+import { discoverOpenPrsStep } from "../src/enforcement/sweep";
+import { getWalkCursor, saveWalkCursor } from "../src/store/db";
+
+describe("discovery walk: enumerates open PRs without any webhook", () => {
+  function walkDb() {
+    const prs = new Map<string, { repo: string; pr: number; login: string; installation_id: number; head_sha: string | null; evaluated_sha: string | null }>();
+    let cursorRow: string | null = null;
+    return {
+      prs,
+      prepare(sql: string) {
+        return {
+          bind: (...v: unknown[]) => ({
+            run: async () => {
+              if (sql.startsWith("INSERT INTO open_prs")) {
+                prs.set(`${v[0]}#${v[1]}`, { repo: v[0] as string, pr: v[1] as number, login: v[2] as string, installation_id: v[3] as number, head_sha: v[4] as string | null, evaluated_sha: null });
+              }
+              if (sql.startsWith("UPDATE open_prs SET evaluated_sha")) {
+                const row = prs.get(`${v[1]}#${v[2]}`);
+                if (row) row.evaluated_sha = v[0] as string;
+              }
+              if (sql.startsWith("INSERT INTO walk_cursor")) cursorRow = v[0] as string;
+            },
+            all: async <T>() => {
+              if (sql.includes("evaluated_sha IS NULL")) {
+                const results = [...prs.values()].filter((r) => r.head_sha !== null && r.evaluated_sha !== r.head_sha).slice(0, v[0] as number).map((r) => ({ repo: r.repo, pr: r.pr, installation_id: r.installation_id, head_sha: r.head_sha as string }));
+                return { results: results as T[] };
+              }
+              return { results: [] as T[] };
+            },
+            first: async <T>() => (sql.includes("walk_cursor") ? ((cursorRow ? { cursor_json: cursorRow } : null) as T) : null),
+          }),
+        };
+      },
+    };
+  }
+
+  it("seeds open_prs for repos whose webhooks never arrived, and persists the walk position", async () => {
+    const db = walkDb();
+    const fx = makeFixture();
+    // installations listing + one installation's repositories + its open pulls
+    fx.routes.set("/app/installations", () => Response.json({ installations: [{ id: 42 }] }, { status: 200, headers: { "content-type": "application/json" } }));
+    fx.routes.set("/installation/repositories", () =>
+      Response.json({ repositories: [{ full_name: "parsanol/parsanol.github.io" }, { full_name: "parsanol/parsanol-rs" }] }, { status: 200, headers: { "content-type": "application/json" } }),
+    );
+    fx.routes.set("/repos/parsanol/parsanol.github.io/pulls", () =>
+      Response.json([{ number: 120, user: { login: "someone" }, head: { sha: "1012340a" } }], { status: 200, headers: { "content-type": "application/json" } }),
+    );
+    fx.routes.set("/repos/parsanol/parsanol-rs/pulls", () => Response.json([], { status: 200, headers: { "content-type": "application/json" } }));
+
+    const env = { GITHUB_APP_ID: "1", APP_PRIVATE_KEY: pem, WEBHOOK_SECRET: "w", OIDC_CLIENT_SECRET: "op-secret", DB: db as unknown as D1Database };
+    const r = await discoverOpenPrsStep(env as never, fx.fetcher);
+    expect(r.repos_seen).toBe(2);
+    expect(r.prs_indexed).toBe(1);
+
+    // the never-delivered PR is now IN the index, primed for the backfill
+    const pending = await openPrsNeedingCheck(db as never, 10);
+    expect(pending).toEqual([{ repo: "parsanol/parsanol.github.io", pr: 120, installation_id: 42, head_sha: "1012340a" }]);
+    // the walk position persisted — and, finishing the last installation,
+    // the loop restarts from the first installation (continuous re-walk)
+    expect(r.wrapped).toBe(true);
+    expect(await getWalkCursor(db as never)).toEqual({ instIndex: 0, repoOffset: 0 });
+
+    // and the backfill finishes what the walk found
+    fx.routes.set("/repos/parsanol/parsanol.github.io/pulls/120", () =>
+      Response.json({ head: { sha: "1012340a" }, changed_files: 1, additions: 2, deletions: 0 }, { status: 200, headers: { "content-type": "application/json" } }),
+    );
+    fx.routes.set("/repos/parsanol/parsanol.github.io/pulls/120/commits", () =>
+      Response.json([{ sha: "1012340a", author: { login: "someone", type: "User" }, commit: { author: { email: "s@x.example" } } }], { status: 200, headers: { "content-type": "application/json" } }),
+    );
+    const env2 = { GITHUB_APP_ID: "1", APP_PRIVATE_KEY: pem, WEBHOOK_SECRET: "w", OIDC_CLIENT_SECRET: "op-secret", DB: db as unknown as D1Database };
+    const bf = await backfillMissingChecks(env2 as never, fx.fetcher);
+    expect(bf.evaluated).toHaveLength(1);
+    expect(await openPrsNeedingCheck(db as never, 10)).toEqual([]);
+  });
+
+  it("the walk wraps around and re-verifies (refreshes head shas)", async () => {
+    const db = walkDb();
+    await saveWalkCursor(db as never, { instIndex: 1, repoOffset: 0 }, "2026-12-01T00:00:00Z");
+    const fx = makeFixture();
+    fx.routes.set("/app/installations", () => Response.json({ installations: [{ id: 42 }] }, { status: 200, headers: { "content-type": "application/json" } }));
+    fx.routes.set("/installation/repositories", () =>
+      Response.json({ repositories: [{ full_name: "parsanol/parsanol-rs" }] }, { status: 200, headers: { "content-type": "application/json" } }),
+    );
+    fx.routes.set("/repos/parsanol/parsanol-rs/pulls", () => Response.json([], { status: 200, headers: { "content-type": "application/json" } }));
+    const env = { GITHUB_APP_ID: "1", APP_PRIVATE_KEY: pem, WEBHOOK_SECRET: "w", OIDC_CLIENT_SECRET: "op-secret", DB: db as unknown as D1Database };
+    const r = await discoverOpenPrsStep(env as never, fx.fetcher);
+    expect(r.wrapped).toBe(true);
+    expect(await getWalkCursor(db as never)).toEqual({ instIndex: 0, repoOffset: 0 });
+  });
+});

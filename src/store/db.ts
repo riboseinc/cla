@@ -249,3 +249,30 @@ export async function openPrsNeedingCheck(db: D1Like, limit: number): Promise<Ar
     .all<{ repo: string; pr: number; installation_id: number; head_sha: string }>();
   return res.results ?? [];
 }
+
+/** The discovery walk's position (issue #148 recurrence): where the
+ *  per-cron enumeration of installations x repositories left off. One
+ *  row, always. */
+export type WalkCursor = { instIndex: number; repoOffset: number };
+
+export async function getWalkCursor(db: D1Like): Promise<WalkCursor | undefined> {
+  const row = await db
+    .prepare("SELECT cursor_json FROM walk_cursor WHERE id = 1")
+    .bind()
+    .first<{ cursor_json: string }>();
+  if (!row?.cursor_json) return undefined;
+  try {
+    const parsed = JSON.parse(row.cursor_json) as { instIndex?: unknown; repoOffset?: unknown };
+    if (typeof parsed.instIndex !== "number" || typeof parsed.repoOffset !== "number") return undefined;
+    return { instIndex: parsed.instIndex, repoOffset: parsed.repoOffset };
+  } catch {
+    return undefined;
+  }
+}
+
+export async function saveWalkCursor(db: D1Like, cursor: WalkCursor, at: string): Promise<void> {
+  await db
+    .prepare("INSERT INTO walk_cursor (id, cursor_json, updated_at) VALUES (1, ?, ?) ON CONFLICT (id) DO UPDATE SET cursor_json = excluded.cursor_json, updated_at = excluded.updated_at")
+    .bind(JSON.stringify(cursor), at)
+    .run();
+}

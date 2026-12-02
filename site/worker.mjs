@@ -68,14 +68,20 @@ export default {
   // The cron tick: the write-back sweep's bounded drain step (issue
   // #59), then the missing-check backfill (issue #148) — indexed heads
   // whose required verdict never materialized (lost webhook) get one
-  // posted here, so delivery luck is never load-bearing.
+  // posted here — then the discovery walk (the #148 recurrence,
+  // parsanol/parsanol.github.io#120): enumerating open PRs directly so
+  // PRs whose webhooks never arrived are indexed and healed too.
   async scheduled(controller, env, ctx) {
-    const { drainSweepStep, backfillMissingChecks } = await import("../src/enforcement/sweep");
+    const { drainSweepStep, backfillMissingChecks, discoverOpenPrsStep } = await import("../src/enforcement/sweep");
     ctx.waitUntil((async () => {
       try {
         await drainSweepStep(env);
       } finally {
-        await backfillMissingChecks(env);
+        try {
+          await backfillMissingChecks(env);
+        } finally {
+          await discoverOpenPrsStep(env);
+        }
       }
     })());
   },

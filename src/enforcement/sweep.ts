@@ -2,7 +2,7 @@ import { GENERATED_CONFIG } from "../generated/config";
 import { TOKEN_CACHE, ETAG_CACHE } from "../cache";
 import { GithubApi } from "../github/api";
 import { portalApi } from "../portal/helpers";
-import { claimSweep, completeSweep, saveSweepCursor, enqueueSweep, openPrsForLogin, upsertOpenPr, markOpenPrEvaluated, openPrsNeedingCheck, type D1Like } from "../store/db";
+import { claimSweep, completeSweep, saveSweepCursor, enqueueSweep, openPrsForLogin, upsertOpenPr, markOpenPrEvaluated, openPrsNeedingCheck, getWalkCursor, saveWalkCursor, type D1Like } from "../store/db";
 import type { Env } from "../env";
 import { evaluatePullRequest, type EnforcementDeps } from "./handler";
 import type { FetchLike } from "../github/api";
@@ -188,3 +188,69 @@ export async function drainSweepStep(env: Env, fetcher: FetchLike = (url, init) 
   await completeSweep(db, claim.login);
   return { drained: claim.login, evaluated: r.evaluated, failed: r.failed, done: true };
 }
+
+/** The discovery walk (issue #148 recurrence): a bounded pass that
+ *  ENUMERATES open pull requests directly — installations x
+ *  repositories, one position per cron tick — seeding the open_prs
+ *  index without waiting for any webhook. This closes the gap the
+ *  backfill alone could not: a PR whose `opened` event was never
+ *  delivered has no index row, so the backfill was blind to it
+ *  (parsanol/parsanol.github.io#120, metanorma/metanorma). Re-walking a
+ *  repository also refreshes head shas, healing lost `synchronize`
+ *  events the same way. The walk loops: when it reaches the end it
+ *  restarts from the first installation, so the estate is re-verified
+ *  continuously. */
+export const DISCOVERY_REPOS_PER_PASS = 20;
+
+export async function discoverOpenPrsStep(env: Env, fetcher: FetchLike = (url, init) => fetch(url, init)): Promise<{ repos_seen: number; prs_indexed: number; wrapped: boolean; cursor: WalkCursorLike }> {
+  const db = env.DB;
+  if (!db) return { repos_seen: 0, prs_indexed: 0, wrapped: false, cursor: { instIndex: 0, repoOffset: 0 } };
+  const saved = await getWalkCursor(db);
+  const cursor = { instIndex: saved?.instIndex ?? 0, repoOffset: saved?.repoOffset ?? 0 };
+  const api = portalApi(env, fetcher, () => Date.now());
+  const insts = await api.appRequest("GET", "/app/installations?per_page=100");
+  if (insts.status !== 200) throw new Error(`installation listing failed: ${insts.status}`);
+  const installations = (JSON.parse(insts.body) as { installations?: Array<{ id: number }> }).installations ?? [];
+
+  let seen = 0;
+  let indexed = 0;
+  let instIndex = cursor.instIndex;
+  let repoOffset = cursor.repoOffset;
+  while (instIndex < installations.length) {
+    const inst = installations[instIndex]!;
+    const page = Math.floor(repoOffset / 100) + 1;
+    const list = await api.request(inst.id, "GET", `/installation/repositories?per_page=100&page=${page}`);
+    const repos = list.status === 200
+      ? ((JSON.parse(list.body) as { repositories?: Array<{ full_name?: string }> }).repositories ?? []).map((r) => r.full_name ?? "").filter(Boolean)
+      : [];
+    if (repoOffset >= repos.length) {
+      instIndex += 1;
+      repoOffset = 0;
+      await saveWalkCursor(db, { instIndex, repoOffset }, new Date().toISOString());
+      continue;
+    }
+    const batch = repos.slice(repoOffset, repoOffset + DISCOVERY_REPOS_PER_PASS);
+    for (const repoFull of batch) {
+      seen += 1;
+      const pulls = await api.request(inst.id, "GET", `/repos/${repoFull}/pulls?state=open&per_page=25`);
+      if (pulls.status !== 200) continue;
+      for (const p of JSON.parse(pulls.body) as Array<{ number?: number; user?: { login?: string }; head?: { sha?: string } }>) {
+        if (typeof p.number !== "number" || !p.user?.login) continue;
+        await upsertOpenPr(db, { repo: repoFull, pr: p.number, login: p.user.login, installationId: inst.id, headSha: p.head?.sha ?? null });
+        indexed += 1;
+      }
+    }
+    const wrapped = instIndex + 1 >= installations.length && repoOffset + batch.length >= repos.length;
+    repoOffset += batch.length;
+    if (wrapped) {
+      instIndex = 0;
+      repoOffset = 0;
+    }
+    await saveWalkCursor(db, { instIndex, repoOffset }, new Date().toISOString());
+    return { repos_seen: seen, prs_indexed: indexed, wrapped, cursor: { instIndex, repoOffset } };
+  }
+  await saveWalkCursor(db, { instIndex: 0, repoOffset: 0 }, new Date().toISOString());
+  return { repos_seen: seen, prs_indexed: indexed, wrapped: true, cursor: { instIndex: 0, repoOffset: 0 } };
+}
+
+type WalkCursorLike = { instIndex: number; repoOffset: number };
