@@ -1156,9 +1156,22 @@ export function createApp(env: Env, overrides?: { fetcher?: FetchLike; now?: () 
       // the verdict run carries the kernel's honest outcome.
       const steps: Array<Record<string, unknown>> = [];
 
+      // An explicit installation_id skips the App-JWT lookup: the one
+      // untested path for temporary private forks (advisories), where
+      // GET /repos/{fork}/installation 404s — but the PARENT org's
+      // installation token may still reach the fork. The operator
+      // supplies the parent installation's id (config records them).
+      const override = Number(body["installation_id"]);
       const inst = await api.appRequest("GET", `/repos/${repo}/installation`);
-      const installationId = inst.status === 200 ? (JSON.parse(inst.body) as { id?: number }).id : undefined;
-      steps.push({ step: "installation", endpoint: `GET /repos/${repo}/installation`, status: inst.status, ok: inst.status === 200 && installationId !== undefined, ...(installationId !== undefined ? { installation_id: installationId } : {}) });
+      const lookedUp = inst.status === 200 ? (JSON.parse(inst.body) as { id?: number }).id : undefined;
+      const installationId = Number.isInteger(override) && override > 0 ? override : lookedUp;
+      steps.push({
+        step: "installation",
+        endpoint: `GET /repos/${repo}/installation`,
+        status: inst.status,
+        ok: installationId !== undefined,
+        ...(installationId !== undefined ? { installation_id: installationId, ...(lookedUp === undefined ? { note: "lookup refused; using the operator-supplied parent installation" } : {}) } : {}),
+      });
       if (installationId === undefined) {
         await ops(c, "evaluate", `${repo}#${pr}`, `probe: installation lookup failed (${inst.status})`);
         return c.json({ ok: false, steps, error: `installation lookup failed (${inst.status})` });
