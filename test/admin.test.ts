@@ -260,3 +260,20 @@ describe("GET /admin/webhook-health — per-org webhook liveness", () => {
     expect(fx.calls).toEqual(fx.calls); // no GitHub calls: D1-only surface
   });
 });
+
+describe("POST /admin/evaluate probe: operator-supplied installation override (advisory forks)", () => {
+  it("the lookup 404s but the supplied parent installation drives the remaining steps", async () => {
+    fx.routes.set("/app/installations/182477603/access_tokens", () => Response.json({ token: "ghs_rnpgp" }, { status: 201 }));
+    fx.routes.set("/repos/rnpgp/rnp-ghsa-x/check-runs", () => Response.json({}, { status: 201 }));
+    fx.routes.set("/repos/rnpgp/rnp-ghsa-x/pulls/1", () => Response.json({ head: { sha: "fork-sha" } }, { status: 200 }));
+    fx.routes.set("/repos/rnpgp/rnp-ghsa-x/pulls/1/commits", () => Response.json([{ author: { login: "dicksonwu654", type: "User" }, commit: { author: { email: "d@x.example" } } }], { status: 200 }));
+    const res = await post("/admin/evaluate", { repo: "rnpgp/rnp-ghsa-x", pr: 1, probe: true, installation_id: 182477603 });
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { ok: boolean; steps: Array<Record<string, unknown>> };
+    expect(body.steps[0]).toMatchObject({ step: "installation", status: 404, ok: true, installation_id: 182477603 });
+    expect(String(body.steps[0]!["note"])).toContain("operator-supplied");
+    // the remaining steps ran on the supplied installation's token
+    expect(body.steps[1]).toMatchObject({ step: "pull", status: 200, ok: true });
+    expect(body.steps[2]).toMatchObject({ step: "check-run-probe", status: 201, ok: true });
+  });
+});
