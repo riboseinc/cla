@@ -1420,6 +1420,13 @@ export function createApp(env: Env, overrides?: { fetcher?: FetchLike; now?: () 
   }
 
   app.notFound((c) => c.json({ error: "not found" }, 404));
+  // Every unhandled exception leaves a trace (the Worker tail is the
+  // diagnostic record): a contributor meeting a bare 500 owes us no
+  // debugging labor (riboseinc/cla#155).
+  app.onError((err, c) => {
+    console.error("unhandled exception", c.req.method, c.req.path, (err as Error).stack ?? String(err));
+    return c.json({ error: "internal error" }, 500);
+  });
   return app;
 }
 
