@@ -14,7 +14,7 @@
   },
   "devDependencies": {
     "@astrojs/check": "^0.9.10",
-    "vue-tsc": "^2.2.10"
+    "vue-tsc": "^3.3.14"
   },
   "scripts": {
     "dev": "astro dev",
