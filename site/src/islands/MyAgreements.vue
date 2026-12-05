@@ -131,19 +131,21 @@ const hashOf = (e: Edition) => e.textSha256.slice(0, 16) + "…";
     <!-- Individual CLA -->
     <section class="mt-8">
       <h2 class="font-mono text-xs uppercase tracking-[0.18em] text-slate-500 dark:text-slate-400">Individual Contributor License Agreement</h2>
-      <div v-if="iclas().length === 0" class="mt-3 flex flex-wrap items-center justify-between gap-3 rounded-sm border border-rule bg-white p-5 dark:bg-ink-2">
-        <p v-if="separate()" class="max-w-prose text-sm leading-relaxed text-slate-600 dark:text-slate-400">
-          Your contributions are covered by an existing Ribose agreement: the
-          CLA process does not apply, and no signature is requested.
+      <!-- A registry member's coverage IS the existing agreement, whatever
+           personal records exist: the statement always leads, and the
+           records below read as history, not as a stale obligation. -->
+      <p v-if="separate()" class="mt-3 max-w-prose rounded-sm border border-rule bg-white p-5 text-sm leading-relaxed text-slate-600 dark:bg-ink-2 dark:text-slate-400">
+        Your contributions are covered by an existing Ribose agreement: the
+        CLA process does not apply, and no signature is requested. Any
+        Individual CLA on record below is kept for the record only.
+      </p>
+      <div v-if="iclas().length === 0 && !separate()" class="mt-3 flex flex-wrap items-center justify-between gap-3 rounded-sm border border-rule bg-white p-5 dark:bg-ink-2">
+        <p class="max-w-prose text-sm leading-relaxed text-slate-600 dark:text-slate-400">
+          No Individual Contributor License Agreement is recorded for this
+          handle. Contributions to Ribose organizations stay blocked until
+          one is on record.
         </p>
-        <template v-else>
-          <p class="max-w-prose text-sm leading-relaxed text-slate-600 dark:text-slate-400">
-            No Individual Contributor License Agreement is recorded for this
-            handle. Contributions to Ribose organizations stay blocked until
-            one is on record.
-          </p>
-          <a href="/icla" class="shrink-0 rounded-sm bg-brand-500 px-4 py-2 text-sm font-medium text-white no-underline hover:bg-brand-400">Sign the ICLA</a>
-        </template>
+        <a href="/icla" class="shrink-0 rounded-sm bg-brand-500 px-4 py-2 text-sm font-medium text-white no-underline hover:bg-brand-400">Sign the ICLA</a>
       </div>
       <ul v-else class="mt-3 space-y-3">
         <li v-for="s in iclas()" :key="s.edition.version + s.edition.textSha256" class="rounded-sm border border-rule bg-white p-5 dark:bg-ink-2">
@@ -154,8 +156,11 @@ const hashOf = (e: Edition) => e.textSha256.slice(0, 16) + "…";
                 edition v{{ s.edition.version }} · sha256 {{ hashOf(s.edition) }}
               </p>
             </div>
-            <span :class="pillClass(s.current)">{{ s.current ? "current" : "stale — the current edition is newer" }}</span>
+            <span :class="pillClass(s.current)">{{ s.current ? "current" : separate() ? "historical" : "stale — the current edition is newer" }}</span>
           </div>
+          <p v-if="separate() && !s.current" class="mt-2 text-xs text-slate-500 dark:text-slate-400">
+            Superseded by a newer edition. It is kept for the record; your coverage comes from an existing Ribose agreement, so nothing is asked of you.
+          </p>
           <div class="mt-3 flex flex-wrap items-center justify-between gap-3 border-t border-rule pt-3">
             <p class="text-xs text-slate-500 dark:text-slate-400">
               Recorded for <span class="font-mono">@{{ bound().github_login }}</span><template v-if="s.email"> · {{ s.email }}</template>
