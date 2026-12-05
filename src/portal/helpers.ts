@@ -69,6 +69,12 @@ export async function signerView(env: Env, fetcher: FetchLike, now: () => number
     // (issue #100): the portal must never ask them to sign, so the view
     // says so instead of showing the sign-up prompt.
     separateAgreement: (GENERATED_CONFIG.instance.separateAgreement?.logins ?? []).some((x) => x.toLowerCase() === l),
+    // The signed-in member's own roster entry (owner directive
+    // 2026-12-05): the staff/contractor classification is shown to the
+    // person themselves on their own record — never rendered about
+    // anyone else here.
+    rosterRole: GENERATED_CONFIG.roster?.members.find((m) => m.login.toLowerCase() === l)?.role ?? null,
+    rosterName: GENERATED_CONFIG.roster?.members.find((m) => m.login.toLowerCase() === l)?.name ?? null,
   };
 }
 

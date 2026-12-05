@@ -30,6 +30,7 @@ const emailNotice = ref("");
 const iclas = () => (me.value?.iclaSignatures as IclaSig[]) ?? [];
 const oclas = () => (me.value?.oclaCoverages as OclaCov[]) ?? [];
 const separate = () => me.value?.separateAgreement === true;
+const rosterRole = () => (typeof me.value?.rosterRole === "string" ? (me.value.rosterRole as string) : null);
 const attributions = () => (me.value?.attributions as Array<{ repo: string; pr: number; agreement: { kind: string } }>) ?? [];
 const commitEmails = () => (me.value?.commitEmails as CommitEmail[]) ?? [];
 const bound = () => (me.value?.bound as { github_login: string }) ?? { github_login: "" };
@@ -134,11 +135,14 @@ const hashOf = (e: Edition) => e.textSha256.slice(0, 16) + "…";
       <!-- A registry member's coverage IS the existing agreement, whatever
            personal records exist: the statement always leads, and the
            records below read as history, not as a stale obligation. -->
-      <p v-if="separate()" class="mt-3 max-w-prose rounded-sm border border-rule bg-white p-5 text-sm leading-relaxed text-slate-600 dark:bg-ink-2 dark:text-slate-400">
-        Your contributions are covered by an existing Ribose agreement: the
-        CLA process does not apply, and no signature is requested. Any
-        Individual CLA on record below is kept for the record only.
-      </p>
+      <div v-if="separate()" class="mt-3 flex flex-wrap items-center justify-between gap-3 rounded-sm border border-rule bg-white p-5 dark:bg-ink-2">
+        <p class="max-w-prose text-sm leading-relaxed text-slate-600 dark:text-slate-400">
+          Your contributions are covered by an existing Ribose agreement<template v-if="rosterRole()"> — you are recorded as Ribose {{ rosterRole() }}</template>:
+          the CLA process does not apply, and no signature is requested. Any
+          Individual CLA on record below is kept for the record only.
+        </p>
+        <span v-if="rosterRole()" class="rounded-sm bg-brand-50 px-2.5 py-1 font-mono text-[11px] uppercase tracking-[0.14em] text-brand-700 dark:bg-brand-900/40 dark:text-brand-300">Ribose {{ rosterRole() }}</span>
+      </div>
       <div v-if="iclas().length === 0 && !separate()" class="mt-3 flex flex-wrap items-center justify-between gap-3 rounded-sm border border-rule bg-white p-5 dark:bg-ink-2">
         <p class="max-w-prose text-sm leading-relaxed text-slate-600 dark:text-slate-400">
           No Individual Contributor License Agreement is recorded for this
