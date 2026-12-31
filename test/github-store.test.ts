@@ -85,3 +85,46 @@ describe("makeListRecords: an incomplete record set is never a snapshot", () => 
     expect(editionDivergences).toEqual([]);
   });
 });
+
+describe("makeListRecords: record reads are conditional (GitHub rate-limit budget)", () => {
+  it("re-reading an unchanged record sends If-None-Match and serves the 304 from cache", async () => {
+    // The rate-limit exhaustion of 2026-12-31: every snapshot load re-read
+    // all ~115 records unconditionally through the one data installation
+    // token, burning the estate's shared hourly quota. A 304 is free.
+    const pem = await makeKeyPem();
+    const blobCalls: (string | undefined)[] = [];
+    const api = new GithubApi({
+      fetcher: async (url, init) => {
+        const u = new URL(url);
+        if (u.pathname === `/app/installations/${DATA_INSTALLATION}/access_tokens`) return Response.json({ token: "ghs_9" }, { status: 201 });
+        if (u.pathname.endsWith("/git/trees/HEAD")) {
+          return Response.json({ tree: [blob("ocla/2026/03/o.json")] }, { status: 200, headers: { etag: '"tree-etag-1"' } });
+        }
+        if (u.pathname.endsWith("/contents/ocla/2026/03/o.json")) {
+          const inm = (init?.headers as Record<string, string> | undefined)?.["If-None-Match"];
+          blobCalls.push(inm);
+          if (inm === '"blob-etag-1"') return new Response(null, { status: 304, headers: { etag: '"blob-etag-1"' } });
+          return Response.json(
+            base64({ id: "o1", orgSlug: "mtg-ag", claEdition: { kind: "ocla", version: "1.0", textSha256: "ocla1sha" }, covered: [{ githubLogin: "tj-91" }] }),
+            { status: 200, headers: { etag: '"blob-etag-1"' } },
+          );
+        }
+        return new Response("not found", { status: 404 });
+      },
+      now: () => 0,
+      appId: "1",
+      privateKeyPem: pem,
+      tokenCache: TOKEN_CACHE,
+      etagCache: ETAG_CACHE,
+    });
+
+    const first = await makeListRecords(api, DATA_INSTALLATION, "o/etag-blob")();
+    expect(first.paths).toEqual(["ocla/2026/03/o.json"]);
+
+    const second = await makeListRecords(api, DATA_INSTALLATION, "o/etag-blob")();
+    const text = await second.read("ocla/2026/03/o.json");
+
+    expect(blobCalls).toEqual([undefined, '"blob-etag-1"']);
+    expect(JSON.parse(text)).toMatchObject({ id: "o1" });
+  });
+});
