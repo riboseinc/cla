@@ -52,6 +52,27 @@ async function importPrivateKey(pem: string): Promise<CryptoKey> {
 
 const b64url = (bytes: Uint8Array): string => Buffer.from(bytes).toString("base64url");
 
+/**
+ * Issue #164: a GitHub 403 is only diagnosable as rate-limit vs
+ * permission with the response's x-ratelimit-* headers and a body
+ * snippet. Log them for every non-OK response (Workers Logs captures
+ * console.error; see the 2026-12-31 sign-in outage).
+ */
+function logGithubError(scope: string, path: string, res: Response, body: string): void {
+  if (res.status < 400) return;
+  console.error(
+    `github api error (${scope}): ` +
+      JSON.stringify({
+        path,
+        status: res.status,
+        limit: res.headers.get("x-ratelimit-limit"),
+        remaining: res.headers.get("x-ratelimit-remaining"),
+        reset: res.headers.get("x-ratelimit-reset"),
+        body: body.slice(0, 200),
+      }),
+  );
+}
+
 export class GithubApi {
   private readonly deps: GithubApiDeps;
   private readonly fetcher: FetchLike;
@@ -91,7 +112,10 @@ export class GithubApi {
         "User-Agent": "ribose-cla",
       },
     });
-    if (!res.ok) throw new Error(`installation token mint failed: ${res.status}`);
+    if (!res.ok) {
+      logGithubError("installation token", `/app/installations/${installationId}/access_tokens`, res, await res.text());
+      throw new Error(`installation token mint failed: ${res.status}`);
+    }
     const body = (await res.json()) as { token: string };
     this.deps.tokenCache.put(key, body.token, TOKEN_TTL_SECONDS);
     return body.token;
@@ -133,6 +157,7 @@ export class GithubApi {
       return { status: 200, body: cached.body, notModified: true };
     }
     const body = await res.text();
+    logGithubError(`installation ${installationId}`, path, res, body);
     if (opts.etagPath && res.ok) {
       const etag = res.headers.get("etag");
       if (etag) this.deps.etagCache.put(opts.etagPath, etag, body);
@@ -151,6 +176,8 @@ export class GithubApi {
         "User-Agent": "ribose-cla",
       },
     });
-    return { status: res.status, body: await res.text() };
+    const body = await res.text();
+    logGithubError("app", path, res, body);
+    return { status: res.status, body };
   }
 }

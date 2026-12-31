@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { generateKeyPairSync } from "node:crypto";
 import { GithubApi, type GithubApiDeps } from "../src/github/api";
 
@@ -157,5 +157,33 @@ describe("GithubApi: ETag-conditional requests", () => {
     const uas = calls.map((c) => ((c.init?.headers ?? {}) as Record<string, string>)["User-Agent"]);
     expect(uas).toHaveLength(2);
     expect(uas.every((ua) => ua === "ribose-cla")).toBe(true);
+  });
+});
+
+describe("GithubApi: non-OK response diagnostics (issue #164)", () => {
+  it("logs status, rate-limit headers and a body snippet on a 403", async () => {
+    const { privatePem } = await makeKeyPem();
+    const fetcher = async (url: string): Promise<Response> => {
+      if (new URL(url).pathname.endsWith("/access_tokens")) {
+        return new Response(JSON.stringify({ token: "ghs_t" }), { status: 201 });
+      }
+      return new Response(JSON.stringify({ message: "API rate limit exceeded" }), {
+        status: 403,
+        headers: { "x-ratelimit-limit": "5000", "x-ratelimit-remaining": "0", "x-ratelimit-reset": "1798701812" },
+      });
+    };
+    const api = new GithubApi(memoryDeps({ privateKeyPem: privatePem, fetcher }));
+    const spy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const r = await api.request(42, "GET", "/repos/o/r/git/trees/HEAD");
+      expect(r.status).toBe(403);
+      const line = spy.mock.calls.map((c) => c.join(" ")).find((s) => s.includes("github api error"));
+      expect(line).toContain("/repos/o/r/git/trees/HEAD");
+      expect(line).toContain('"remaining":"0"');
+      expect(line).toContain('"reset":"1798701812"');
+      expect(line).toContain("API rate limit exceeded");
+    } finally {
+      spy.mockRestore();
+    }
   });
 });

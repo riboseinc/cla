@@ -7,7 +7,12 @@
  * the rest of the system is already written against.
  */
 
-export const KERNEL_VERSION = "0.1.0";
+import kernelPkg from "../package.json";
+
+/** The kernel's version IS its package version — one source of truth.
+ *  (It was a hand-written constant that stayed "0.1.0" after the v1.0.0
+ *  release bump; /healthz kept reporting the stale number.) */
+export const KERNEL_VERSION: string = kernelPkg.version;
 
 /** Content-addressed edition identity (docs/design.md §3.6). */
 export type ClaEdition = {

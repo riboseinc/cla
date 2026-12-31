@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { createApp } from "../src/app";
 import { GENERATED_CONFIG } from "../src/generated/config";
+import kernelPkg from "../packages/kernel/package.json";
 
 describe("smoke: the app answers with content", () => {
   it("/healthz answers 200 with a content-assertable body", async () => {
@@ -11,6 +12,9 @@ describe("smoke: the app answers with content", () => {
     const body = (await res.json()) as Record<string, unknown>;
     expect(body["service"]).toBe("ribose-cla");
     expect(body["status"]).toBe("ok");
+    // The healthz kernel version must track the released kernel package
+    // (it stayed "0.1.0" after the v1.0.0 bump when it was a hand constant).
+    expect(body["kernel"]).toBe(kernelPkg.version);
   });
 
   it("unknown routes answer 404 json", async () => {
