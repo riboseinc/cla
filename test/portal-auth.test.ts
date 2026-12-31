@@ -36,11 +36,12 @@ async function mintIdToken(keys: OpKeys, claims: Record<string, unknown>, postur
 
 function rawToDer(raw: Uint8Array): Uint8Array {
   const half = (v: Uint8Array): Uint8Array => {
+    // DER INTEGER is minimal big-endian: strip LEADING zeros only — a
+    // trailing zero byte is part of the value. (Stripping it corrupted
+    // ~1/128 signatures and made the identity-first test flaky.)
     let s = 0;
     while (s < v.length - 1 && v[s] === 0) s++;
-    let e = v.length;
-    while (e > 1 && v[e - 1] === 0) e--;
-    const core = v.slice(s, e);
+    const core = v.slice(s);
     return core[0]! & 0x80 ? new Uint8Array([0x00, ...core]) : core;
   };
   const r = half(raw.slice(0, 32));
