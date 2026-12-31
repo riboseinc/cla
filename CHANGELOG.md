@@ -4,6 +4,18 @@ All notable changes to the Ribose CLA app (`ribose-cla`) are recorded here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and releases are cut as SemVer tags (`vX.Y.Z`).
 
+## [1.0.1] — 2026-12-31
+
+### Fixed
+
+- `/healthz` reports the kernel version from `packages/kernel/package.json`
+  (it stayed `"0.1.0"` after the v1.0.0 version bump because it was a
+  hand-written constant).
+- `GithubApi` logs every non-OK GitHub response with status, path,
+  `x-ratelimit-limit` / `x-ratelimit-remaining` / `x-ratelimit-reset`
+  headers and a 200-char body snippet — a 403 is now diagnosable as
+  rate-limit vs permission in Workers Logs (issue #164).
+
 ## [1.0.0] — 2026-12-31
 
 The first tagged release of the Ribose CLA GitHub App and portal.
