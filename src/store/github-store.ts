@@ -28,7 +28,12 @@ export function makeListRecords(api: GithubApi, installationId: number, dataRepo
     const blobs = new Map<string, string>();
     await Promise.all(
       paths.map(async (p) => {
-        const res = await api.request(installationId, "GET", `/repos/${dataRepo}/contents/${p}`);
+        // Conditional: a 304 is free of the installation's GitHub API
+        // rate limit (the rate limit exhaustion of 2026-12-31: every
+        // evaluation re-read all ~115 records unconditionally, through
+        // the one data installation token the whole estate shares). The
+        // ETag-keyed response cache makes a warm re-read cost nothing.
+        const res = await api.request(installationId, "GET", `/repos/${dataRepo}/contents/${p}`, { etagPath: `blob:${dataRepo}:${p}` });
         // A read that did not happen is NOT an invalid record: folding the
         // miss into `rejected` (as a vanished file would read downstream)
         // quietly deletes a signature's coverage — the false "outstanding"

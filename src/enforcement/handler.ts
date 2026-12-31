@@ -3,7 +3,7 @@ import type { FetchLike } from "../github/api";
 import { evaluate } from "@riboseinc/cla-kernel";
 import type { AppConfig } from "../config";
 import { kernelEditions } from "../config";
-import { loadSnapshot, oclaForSlug } from "../store/load";
+import { loadSnapshot, oclaForSlug, type LoadedSnapshot } from "../store/load";
 import { fetchPrCommitters, fetchPrStats, fetchPrHeadSha, fetchPushDiff } from "../github/pulls";
 import type { GithubApi } from "../github/api";
 import { makeListRecords } from "../store/github-store";
@@ -34,6 +34,22 @@ export type EnforcementDeps = {
 
 const CHECK_NAME_LOCAL = CHECK_NAME;
 
+/** The snapshot a bot-only evaluation needs: none. fetchPrCommitters
+ *  drops bot authors, so an empty committer set is always a pass and
+ *  never reads a record — skip the data-repo load (~115 GitHub API reads
+ *  on the estate's one shared data installation token; a dependabot
+ *  burst exhausted its hourly quota on 2026-12-31). */
+const emptyLoadedSnapshot = (): LoadedSnapshot => ({
+  snapshot: { iclas: [], oclas: [], revokedIds: [], attributions: [], thirdParties: [], verifiedEmails: [] },
+  rejected: [],
+  editionDivergences: [],
+  mods: [],
+  roles: [],
+  links: [],
+  emails: [],
+  oclaPocs: {},
+});
+
 export async function evaluatePullRequest(
   deps: EnforcementDeps,
   args: { installationId: number; repoFullName: string; prNumber: number; headSha: string },
@@ -62,11 +78,16 @@ export async function evaluatePullRequest(
   const editions = kernelEditions(deps.config);
   // Data-repo reads go through the installation that OWNS the data repo
   // (config's data_installation_id) — one app JWT mints tokens for any
-  // of its installations; installations never span orgs.
-  const loaded = await loadSnapshot(
-    { listRecords: makeListRecords(deps.api, deps.config.github.dataInstallationId, deps.config.github.dataRepo) },
-    editions,
-  );
+  // of its installations; installations never span orgs. Bot-only PRs
+  // (dependabot[bot], github-actions[bot], …) have no committers to
+  // evaluate: the verdict is pass without reading a single record.
+  const loaded =
+    committers.length === 0
+      ? emptyLoadedSnapshot()
+      : await loadSnapshot(
+          { listRecords: makeListRecords(deps.api, deps.config.github.dataInstallationId, deps.config.github.dataRepo) },
+          editions,
+        );
   loaded.snapshot.msaLogins = deps.config.instance.separateAgreement?.logins ?? [];
   loaded.snapshot.msaEmails = deps.config.instance.separateAgreement?.emails ?? [];
   // A stale deployment makes every record of the current edition read as
@@ -183,10 +204,13 @@ export async function evaluateDefaultBranchPush(
   }
 
   const editions = kernelEditions(deps.config);
-  const loaded = await loadSnapshot(
-    { listRecords: makeListRecords(deps.api, deps.config.github.dataInstallationId, deps.config.github.dataRepo) },
-    editions,
-  );
+  const loaded =
+    push.committers.length === 0
+      ? emptyLoadedSnapshot()
+      : await loadSnapshot(
+          { listRecords: makeListRecords(deps.api, deps.config.github.dataInstallationId, deps.config.github.dataRepo) },
+          editions,
+        );
   loaded.snapshot.msaLogins = deps.config.instance.separateAgreement?.logins ?? [];
   loaded.snapshot.msaEmails = deps.config.instance.separateAgreement?.emails ?? [];
   if (loaded.editionDivergences.length > 0) {
