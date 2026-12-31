@@ -1,6 +1,6 @@
 {
   "name": "ribose-cla",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "private": true,
   "description": "Ribose CLA \u2014 Contributor License Agreement enforcement for the Ribose GitHub estate (GitHub App)",
   "type": "module",
